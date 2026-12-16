@@ -48,8 +48,8 @@ jobs:
       - name: Install Npcap SDK (Windows)
         if: runner.os == 'Windows'
         run: |
-          curl https://npcap.com/dist/npcap-sdk-1.15.zip -o sdk.zip
-          unzip sdk.zip
+          curl.exe -fsSL https://npcap.com/dist/npcap-sdk-1.15.zip -o sdk.zip
+          Expand-Archive -Path sdk.zip -DestinationPath . -Force
       - run: rustup component add clippy
       - run: cargo check --release ${{ matrix.rust_features }} --locked
       - run: cargo fmt --check
