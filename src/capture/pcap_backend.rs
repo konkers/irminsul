@@ -1,9 +1,55 @@
 use anyhow::anyhow;
 use async_trait::async_trait;
-use pcap::{Active, Capture, ConnectionStatus, Device};
+use pcap::{Active, Capture, ConnectionStatus, Device, Linktype};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use crate::capture::{CaptureBackend, CaptureError, PORT_RANGE, Result};
+
+/// How packets from a device are framed, i.e. what comes before the IP header.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Framing {
+    /// Passed through as is.
+    Ethernet,
+    /// No link layer. Used by tunnel devices such as WireGuard, Tailscale and other VPNs.
+    RawIp,
+    /// A 4 byte address family. Used by loopback and tunnel devices on macOS and the BSDs.
+    AddressFamily,
+}
+
+impl Framing {
+    fn from_linktype(linktype: Linktype) -> Self {
+        match linktype.0 {
+            // DLT_RAW is 12 or 14 depending on the platform, LINKTYPE_RAW is 101.
+            12 | 14 | 101 => Self::RawIp,
+            // DLT_NULL and DLT_LOOP
+            0 | 108 => Self::AddressFamily,
+            _ => Self::Ethernet,
+        }
+    }
+
+    /// Converts a captured packet to an Ethernet frame, which is the only framing the packet
+    /// parser understands. Returns `None` if the packet is not IP.
+    fn to_ethernet(self, data: &[u8]) -> Option<Vec<u8>> {
+        let ip = match self {
+            Self::Ethernet => return Some(data.to_vec()),
+            Self::RawIp => data,
+            Self::AddressFamily => data.get(4..)?,
+        };
+
+        let ether_type: [u8; 2] = match ip.first()? >> 4 {
+            4 => [0x08, 0x00],
+            6 => [0x86, 0xdd],
+            _ => return None,
+        };
+
+        // The MAC addresses are never looked at, so leave them zeroed.
+        let mut frame = Vec::with_capacity(14 + ip.len());
+        frame.extend_from_slice(&[0; 12]);
+        frame.extend_from_slice(&ether_type);
+        frame.extend_from_slice(ip);
+        Some(frame)
+    }
+}
 
 pub struct PcapBackend {
     packet_rx: UnboundedReceiver<Result<Vec<u8>>>,
@@ -122,12 +168,18 @@ impl PcapBackend {
         packet_tx: UnboundedSender<Result<Vec<u8>>>,
         device_identifier: String,
     ) {
+        let framing = Framing::from_linktype(capture.get_datalink());
+        tracing::info!("Device {} uses {:?} framing", device_identifier, framing);
+
         let mut has_captured = false;
         loop {
             match capture.next_packet() {
                 Ok(packet) => {
                     has_captured = true;
-                    if packet_tx.send(Ok(packet.data.to_vec())).is_err() {
+                    let Some(frame) = framing.to_ethernet(packet.data) else {
+                        continue;
+                    };
+                    if packet_tx.send(Ok(frame)).is_err() {
                         // If the `PcapBackend` is dropped, the receiver side will be dropped, and
                         // `send` will return an error.  This is a signal to terminate this thread.
                         tracing::info!(
@@ -169,5 +221,45 @@ impl CaptureBackend for PcapBackend {
             Some(Err(err)) => Err(err),
             None => Err(CaptureError::CaptureClosed),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ethernet_is_passed_through() {
+        let framing = Framing::from_linktype(Linktype(1));
+        assert_eq!(framing.to_ethernet(&[1, 2, 3]), Some(vec![1, 2, 3]));
+    }
+
+    #[test]
+    fn raw_ip_gets_an_ethernet_header() {
+        for linktype in [12, 14, 101] {
+            let framing = Framing::from_linktype(Linktype(linktype));
+
+            let v4 = framing.to_ethernet(&[0x45, 0xaa]).unwrap();
+            assert_eq!(v4[12..], [0x08, 0x00, 0x45, 0xaa]);
+
+            let v6 = framing.to_ethernet(&[0x60, 0xbb]).unwrap();
+            assert_eq!(v6[12..], [0x86, 0xdd, 0x60, 0xbb]);
+        }
+    }
+
+    #[test]
+    fn address_family_is_replaced_by_an_ethernet_header() {
+        for linktype in [0, 108] {
+            let framing = Framing::from_linktype(Linktype(linktype));
+            let frame = framing.to_ethernet(&[2, 0, 0, 0, 0x45, 0xaa]).unwrap();
+            assert_eq!(frame[12..], [0x08, 0x00, 0x45, 0xaa]);
+        }
+    }
+
+    #[test]
+    fn non_ip_packets_are_dropped() {
+        assert_eq!(Framing::RawIp.to_ethernet(&[]), None);
+        assert_eq!(Framing::RawIp.to_ethernet(&[0x10]), None);
+        assert_eq!(Framing::AddressFamily.to_ethernet(&[2, 0]), None);
     }
 }
